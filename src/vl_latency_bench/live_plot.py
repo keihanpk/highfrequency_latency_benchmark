@@ -113,7 +113,7 @@ class LivePlotter:
         network = [point.network_rtt_ms for point in self.request_points]
         prompt_tokens = [point.prompt_tokens for point in self.request_points]
 
-        self.metrics_ax.plot(sequences, adjusted, marker="o", label="Action end - RTT")
+        self.metrics_ax.plot(sequences, adjusted, marker="o", label="Measured latency - RTT")
         self.metrics_ax.plot(sequences, ttft, marker="s", label="TTFT")
         self.metrics_ax.plot(sequences, network, marker="^", label="Network RTT")
         self.metrics_ax.legend(loc="upper left")

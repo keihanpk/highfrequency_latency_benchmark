@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 
-ACTION_BLOCK_PATTERN = re.compile(
-    r"<\|action_start\|>(.*?)<\|action_end\|>",
-    re.DOTALL,
-)
+PRIMARY_ACTION_START_MARKER = "[[ACTION_START]]"
+PRIMARY_ACTION_END_MARKER = "[[ACTION_END]]"
+LEGACY_ACTION_START_MARKER = "<|action_start|>"
+LEGACY_ACTION_END_MARKER = "<|action_end|>"
+ACTION_MARKER_PAIRS = [
+    (PRIMARY_ACTION_START_MARKER, PRIMARY_ACTION_END_MARKER),
+    (LEGACY_ACTION_START_MARKER, LEGACY_ACTION_END_MARKER),
+]
+EXPECTED_KEY_SECTION_COUNT = 6
 
 
 @dataclass(slots=True)
@@ -37,10 +41,40 @@ class ActionProgress:
 
 
 def extract_action_block(text: str) -> str | None:
-    match = ACTION_BLOCK_PATTERN.search(text)
-    if not match:
-        return None
-    return match.group(0)
+    for start_marker, end_marker in ACTION_MARKER_PAIRS:
+        start_index = text.find(start_marker)
+        if start_index == -1:
+            continue
+        end_index = text.find(end_marker, start_index + len(start_marker))
+        if end_index == -1:
+            continue
+        end_index += len(end_marker)
+        return text[start_index:end_index]
+    return None
+
+
+def _normalize_key_sections(key_sections: list[str]) -> list[str]:
+    key_sections = [section.strip() for section in key_sections]
+    if len(key_sections) == EXPECTED_KEY_SECTION_COUNT:
+        return key_sections
+
+    if len(key_sections) == EXPECTED_KEY_SECTION_COUNT - 1:
+        if key_sections and key_sections[-1] and any(not section for section in key_sections[:-1]):
+            return key_sections[:-1] + [""] + [key_sections[-1]]
+        return key_sections + [""]
+
+    raise ValueError(
+        "Expected one mouse section and six key sections inside the action block."
+    )
+
+
+def _format_inner_action_block(mouse_tokens: list[str], key_sections: list[str]) -> str:
+    inner = " ".join(mouse_tokens)
+    for key_section in key_sections:
+        inner += " ;"
+        if key_section:
+            inner += f" {key_section}"
+    return inner
 
 
 def parse_action_block(text: str) -> ActionBlock:
@@ -48,9 +82,15 @@ def parse_action_block(text: str) -> ActionBlock:
     if block is None:
         raise ValueError("No action block found in streamed text.")
 
-    inner = block.replace("<|action_start|>", "", 1).replace("<|action_end|>", "", 1).strip()
+    inner = block
+    block_markers = ACTION_MARKER_PAIRS[0]
+    for start_marker, end_marker in ACTION_MARKER_PAIRS:
+        if block.startswith(start_marker) and block.endswith(end_marker):
+            block_markers = (start_marker, end_marker)
+            inner = block[len(start_marker) : -len(end_marker)].strip()
+            break
     parts = [part.strip() for part in inner.split(";")]
-    if len(parts) != 7:
+    if len(parts) < 2:
         raise ValueError(
             "Expected one mouse section and six key sections inside the action block."
         )
@@ -60,14 +100,21 @@ def parse_action_block(text: str) -> ActionBlock:
         raise ValueError("Mouse section must contain exactly three integers: X Y Z.")
 
     mouse_x, mouse_y, scroll = (int(token) for token in mouse_tokens)
+    key_sections = _normalize_key_sections(parts[1:])
     steps: list[ActionStep] = []
-    for step_offset, raw_keys in enumerate(parts[1:]):
+    for step_offset, raw_keys in enumerate(key_sections):
         keys = raw_keys.split() if raw_keys else []
         label = " ".join(keys) if keys else "(no keys)"
         steps.append(ActionStep(step_index=step_offset, keys=keys, label=label))
 
+    start_marker, end_marker = block_markers
+    normalized_block = (
+        f"{start_marker}"
+        f"{_format_inner_action_block(mouse_tokens, key_sections)}"
+        f"{end_marker}"
+    )
     return ActionBlock(
-        raw_block=block,
+        raw_block=normalized_block,
         mouse_x=mouse_x,
         mouse_y=mouse_y,
         scroll=scroll,
@@ -76,11 +123,17 @@ def parse_action_block(text: str) -> ActionBlock:
 
 
 def parse_action_progress(text: str) -> ActionProgress | None:
-    start_marker = "<|action_start|>"
-    end_marker = "<|action_end|>"
-    start_index = text.find(start_marker)
-    if start_index == -1:
+    selected_markers: tuple[str, str] | None = None
+    start_index = -1
+    for start_marker, end_marker in ACTION_MARKER_PAIRS:
+        start_index = text.find(start_marker)
+        if start_index != -1:
+            selected_markers = (start_marker, end_marker)
+            break
+    if selected_markers is None:
         return None
+
+    start_marker, end_marker = selected_markers
 
     inner = text[start_index + len(start_marker) :]
     is_complete = False
@@ -105,9 +158,15 @@ def parse_action_progress(text: str) -> ActionProgress | None:
                 mouse_ready = False
 
     if mouse_ready:
-        completed_group_parts = parts[1:] if is_complete else parts[1:-1]
+        if is_complete:
+            try:
+                completed_group_parts = _normalize_key_sections(parts[1:])
+            except ValueError:
+                completed_group_parts = [part.strip() for part in parts[1:]]
+        else:
+            completed_group_parts = [part.strip() for part in parts[1:-1]]
         for step_index, raw_keys in enumerate(completed_group_parts[:6]):
-            keys = raw_keys.strip().split() if raw_keys.strip() else []
+            keys = raw_keys.split() if raw_keys else []
             completed_steps.append(
                 ActionStep(
                     step_index=step_index,

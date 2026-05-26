@@ -9,6 +9,15 @@ from typing import Any
 
 from PIL import Image
 
+EVALUATION_MODE_ACTION_BLOCK = "action_block"
+EVALUATION_MODE_TOKEN_INTERVAL = "token_interval"
+EVALUATION_MODE_THROUGHPUT = "throughput"
+EVALUATION_MODES = {
+    EVALUATION_MODE_ACTION_BLOCK,
+    EVALUATION_MODE_TOKEN_INTERVAL,
+    EVALUATION_MODE_THROUGHPUT,
+}
+
 
 @dataclass(slots=True)
 class ImageInput:
@@ -112,6 +121,10 @@ class OpenAICompatibleEndpoint:
     api_key: str
     model: str
     chat_completions_path: str = "/chat/completions"
+    flush_cache_after_stream: bool = False
+    flush_cache_path: str = "/flush_cache"
+    flush_cache_timeout_s: float = 30.0
+    flush_cache_required: bool = True
     latency_probe_path: str = "/models"
     latency_probe_method: str = "GET"
     latency_probe_samples: int = 3
@@ -127,12 +140,35 @@ class GenerationConfig:
     max_tokens: int = 192
     top_p: float | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
+    force_cold_requests: bool = False
+    cache_salt_prefix: str = "vl-bench-cold"
+
+    def cache_salt_for_request(self, request_sequence: int | None) -> str | None:
+        if not self.force_cold_requests:
+            return None
+        if request_sequence is None:
+            raise ValueError("request_sequence is required when force_cold_requests=True.")
+        return f"{self.cache_salt_prefix}-request-{request_sequence}"
 
 
 @dataclass(slots=True)
 class TokenCounterConfig:
     encoding_name: str = "o200k_base"
     fallback_chars_per_token: float = 4.0
+    tokenizer_path: str | None = None
+
+
+@dataclass(slots=True)
+class EvaluationConfig:
+    mode: str = EVALUATION_MODE_ACTION_BLOCK
+    token_interval: int = 8
+
+    def __post_init__(self) -> None:
+        if self.mode not in EVALUATION_MODES:
+            allowed_modes = ", ".join(sorted(EVALUATION_MODES))
+            raise ValueError(f"Unsupported evaluation mode {self.mode!r}. Expected one of: {allowed_modes}.")
+        if self.token_interval < 1:
+            raise ValueError("token_interval must be at least 1.")
 
 
 @dataclass(slots=True)
@@ -144,9 +180,15 @@ class ExperimentConfig:
     request: RequestTemplate
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     token_counter: TokenCounterConfig = field(default_factory=TokenCounterConfig)
+    evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     action_step_interval_ms: int = 33
+    model_size_b: float | None = None
 
-    def build_payload(self, previous_action_blocks: list[str]) -> dict[str, Any]:
+    def build_payload(
+        self,
+        previous_action_blocks: list[str],
+        request_sequence: int | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.endpoint.model,
             "messages": self.request.build_messages(previous_action_blocks),
@@ -157,6 +199,9 @@ class ExperimentConfig:
         if self.generation.top_p is not None:
             payload["top_p"] = self.generation.top_p
         payload.update(self.generation.extra_body)
+        cache_salt = self.generation.cache_salt_for_request(request_sequence)
+        if cache_salt is not None:
+            payload["cache_salt"] = cache_salt
         return payload
 
 
@@ -166,6 +211,7 @@ class BenchmarkSuiteConfig:
     artifact_root: str = "artifacts"
     save_stream_chunks: bool = True
     save_request_payloads: bool = True
+    enable_live_plot: bool = False
     experiments: list[ExperimentConfig] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
